@@ -3864,7 +3864,11 @@ def _send_reset_email(to_email: str, reset_url: str) -> bool:
     from email.mime.multipart import MIMEMultipart
 
     smtp_user = "purebrain@puremarketing.ai"
-    smtp_pass = "mldvztmeligxhyaw"
+    smtp_pass = os.environ.get("PORTAL_SMTP_PASS", "")
+    if not smtp_pass:
+        # fail closed: no default secret ships in source (ticket 4203)
+        print("[reset-email] PORTAL_SMTP_PASS not set; reset email not sent")
+        return False
 
     msg = MIMEMultipart("alternative")
     msg["From"] = f"PureBrain <{smtp_user}>"
