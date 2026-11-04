@@ -62,6 +62,17 @@ def _is_placeholder(val: str) -> bool:
     return False
 
 
+def _baseline():
+    """Optional tests/secret_literal_baseline.txt: lines 'relpath::varname' for PRE-EXISTING
+    non-smtp findings still awaiting rotation. New literals still fail. smtp/mail names can
+    never be baselined."""
+    p = os.path.join(ROOT, "tests", "secret_literal_baseline.txt")
+    try:
+        return {l.strip() for l in open(p, encoding="utf-8") if l.strip() and not l.startswith("#")}
+    except OSError:
+        return set()
+
+
 def _files():
     try:
         out = subprocess.run(["git", "-C", ROOT, "ls-files", "-z"], capture_output=True, check=True).stdout
@@ -83,6 +94,7 @@ def _files():
 
 def find_hardcoded_secrets():
     findings = []
+    base = _baseline()
     for path in _files():
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -95,7 +107,8 @@ def find_hardcoded_secrets():
                         if STRICT_NAME.search(name):
                             findings.append((rel, n, name))  # smtp/mail creds: never allowed, not even in tests
                         elif not _is_placeholder(val) and not _is_test_file(rel):
-                            findings.append((rel, n, name))
+                            if f"{rel}::{name}" not in base:
+                                findings.append((rel, n, name))
         except OSError:
             continue
     return findings
