@@ -1,0 +1,96 @@
+--- a0/portal_server.py
++++ a1/portal_server.py
+@@ -843,6 +843,8 @@
+     ok, detail = await _tmux_type_text(session, text, leading_newline=True)
+     if not ok:
+         return False, detail
++    if _pane_dialog_open_sync(session, text):     # a dialog opened while we typed: never press Enter on it
++        return False, "dialog_open"
+     if size > _TMUX_ARG_SAFE_BYTES:
+         # Claude Code drops an Enter that lands while it is still taking in a big paste.
+         await asyncio.sleep(min(3.0, 0.4 + size / 50000.0))
+@@ -852,6 +854,34 @@
+     return True, ""
+ 
+ 
++_DIALOG_BOX_RE = re.compile(r"Enter to select", re.I)
++_DIALOG_Q_RE = re.compile(r"Do you want to (?:proceed|make this edit|create|allow|overwrite|delete|run)", re.I)
++_DIALOG_OPT_RE = re.compile(r"^\s*[❯>]?\s*1\.\s+Yes", re.I)
++
++
++def _screen_has_dialog(raw: str, own_text: str = "") -> bool:
++    """True when `raw` (a `tmux capture-pane -p` dump) shows an approval / question dialog: the "Enter to select"
++    footer, or a "Do you want to ...?" question with a numbered "1. Yes" option. Lines that are part of the
++    message just typed (`own_text`) are ignored; the usage-limit "esc to cancel" banner is not a dialog."""
++    def bare(l):
++        return str(l).strip(" \t│┃║|╭╮╰╯─>❯").strip()
++    own_blob = " ".join(b for b in (bare(l) for l in str(own_text).splitlines()) if b)
++    lines = [l.rstrip() for l in str(raw).splitlines()
++             if l.strip() and not (len(bare(l)) >= 3 and bare(l) in own_blob)][-30:]
++    if any(_DIALOG_BOX_RE.search(l) for l in lines):
++        return True
++    return bool(any(_DIALOG_Q_RE.search(l) for l in lines) and any(_DIALOG_OPT_RE.match(l) for l in lines))
++
++
++def _pane_dialog_open_sync(target: str, own_text: str = "") -> bool:
++    """True only when a dialog is positively seen on the visible screen; an unreadable screen counts as no dialog."""
++    try:
++        r = subprocess.run(["tmux", "capture-pane", "-p", "-t", target], capture_output=True, timeout=3)
++        return r.returncode == 0 and _screen_has_dialog(r.stdout.decode("utf-8", errors="replace"), own_text)
++    except Exception:
++        return False
++
++
+ async def api_chat_send(request: Request) -> JSONResponse:
+     """Inject a message into the tmux session. Response comes via /api/chat/stream or history."""
+     if not check_auth(request):
+@@ -884,12 +914,27 @@
+         tagged = f"[portal] {message}"
+ 
+     pane = _find_primary_pane()
+-    try:
+-        # Ticket 4934: long text goes through a tmux paste buffer (see _tmux_type_text);
+-        # a failure is reported to the owner in the chat, never swallowed.
+-        delivered, detail = await _deliver_owner_chat_text(pane, tagged)
+-    except Exception as e:  # defensive: the helpers do not raise
+-        delivered, detail = False, f"tmux error: {e}"
++    # A Claude Code approval dialog owns the keyboard: typing is swallowed (no user turn) and Enter selects "1. Yes".
++    # Read the screen first; a dialog means type nothing, press nothing, tell the owner (arsenal-art, 2026-12-05/07).
++    if _pane_dialog_open_sync(pane):
++        detail = "dialog_open"
++        delivered = False
++    else:
++        try:
++            # Ticket 4934: long text goes through a tmux paste buffer (see _tmux_type_text);
++            # a failure is reported to the owner in the chat, never swallowed.
++            delivered, detail = await _deliver_owner_chat_text(pane, tagged)
++        except Exception as e:  # defensive: the helpers do not raise
++            delivered, detail = False, f"tmux error: {e}"
++    if not delivered and detail == "dialog_open":
++        print("[portal] chat send NOT delivered: an approval dialog is on screen")
++        _save_portal_message(
++            "⚠️ Your last message was not delivered: your AI is waiting on a permission approval on its "
++            "own screen, and that screen takes no typing until it is answered, so your AI has not seen your "
++            "message. Please send it again in a few minutes.",
++            role="assistant")   # the chat log is what the owner's page reads, so the notice shows up there
++        return JSONResponse({"error": "message not delivered to the AI", "delivered": False,
++                             "reason": "dialog_open"}, status_code=409)
+     if not delivered:
+         print(f"[portal] chat send NOT delivered (len={len(message)}): {detail}")
+         _save_portal_message(
+@@ -903,10 +948,14 @@
+             status_code=500,
+         )
+     # 5x Enter retries (matches Telegram bridge pattern) — ensures Claude
+-    # processes the message even if busy with tool calls or generation
++    # processes the message even if busy with tool calls or generation.
++    # An Enter on an approval dialog selects "1. Yes": stop retrying the moment one is on screen.
+     async def _retry_enters():
+         for _ in range(5):
+             await asyncio.sleep(0.5)
++            if _pane_dialog_open_sync(pane, tagged):
++                print("[portal] retry Enters stopped: an approval dialog is on screen")
++                return
+             subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"],
+                            check=False, stderr=subprocess.DEVNULL)
+     asyncio.ensure_future(_retry_enters())
