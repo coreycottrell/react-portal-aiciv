@@ -3863,8 +3863,14 @@ def _send_reset_email(to_email: str, reset_url: str) -> bool:
     from email.mime.text import MIMEText
     from email.mime.multipart import MIMEMultipart
 
-    smtp_user = "purebrain@puremarketing.ai"
-    smtp_pass = "mldvztmeligxhyaw"
+    # The mail login is read from the environment, never from source (ticket 4203, 12-30 re-report).
+    # PORTAL_SMTP_USER defaults to the public sender address; PORTAL_SMTP_PASS has NO default.
+    smtp_user = os.environ.get("PORTAL_SMTP_USER", "purebrain@puremarketing.ai")
+    smtp_pass = os.environ.get("PORTAL_SMTP_PASS", "")
+    if not smtp_pass:
+        # fail closed: send nothing, say why, never fall back to a baked-in secret
+        print("[reset-email] PORTAL_SMTP_PASS is not set in the portal environment; reset email NOT sent")
+        return False
 
     msg = MIMEMultipart("alternative")
     msg["From"] = f"PureBrain <{smtp_user}>"
